@@ -5251,8 +5251,17 @@ class FlexAttentionHigherOrderVariable(TorchHigherOrderOperatorVariable):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
+        from torch._higher_order_ops.flex_attention import _FLEX_ATTENTION_KWARGS
+
         from .builder import wrap_fx_proxy
 
+        # Keyword-only HOP arguments (e.g. out_dtype) stay keyword arguments on the
+        # node and, as in FlexAttentionHOP.__call__, are recorded only when set.
+        hop_kwargs = {
+            k: v
+            for k, v in kwargs.items()
+            if k in _FLEX_ATTENTION_KWARGS and not v.is_constant_none()
+        }
         (
             query,
             key,
@@ -5261,7 +5270,10 @@ class FlexAttentionHigherOrderVariable(TorchHigherOrderOperatorVariable):
             block_mask,
             scale,
             kernel_options,
-        ) = self.normalize_to_args(list(args), kwargs)
+        ) = self.normalize_to_args(
+            list(args),
+            {k: v for k, v in kwargs.items() if k not in _FLEX_ATTENTION_KWARGS},
+        )
 
         score_mod_node, score_mod_lifted_args = self.create_wrapped_node(
             tx, query, score_mod, "score_mod"
@@ -5289,7 +5301,7 @@ class FlexAttentionHigherOrderVariable(TorchHigherOrderOperatorVariable):
         # Store the invocation as a call
         # Norm_kwargs contains the score_function and we don't want to proxy this because
         # Proxying user defined functions is not supported.
-        inp_args, _ = proxy_args_kwargs(proxied_args, {})
+        inp_args, inp_kwargs = proxy_args_kwargs(proxied_args, hop_kwargs)
 
         # Compose the ordered HOO args:
         # - inp_args: [query, key, value, block_mask, scale, kernel_options]
@@ -5312,7 +5324,7 @@ class FlexAttentionHigherOrderVariable(TorchHigherOrderOperatorVariable):
                         score_mod_lifted_args,
                         mask_fn_lifted_args,
                     ),
-                    kwargs={},
+                    kwargs=inp_kwargs,
                 ),
                 example_value=None,
             )

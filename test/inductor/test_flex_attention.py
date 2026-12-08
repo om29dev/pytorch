@@ -3811,7 +3811,132 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
     @supported_platform
     @skip_on_cpu
     @expected_not_implemented_on_mps
-    def test_lse_only_backward(self, device):
+    @common_utils.parametrize("backend", ["eager", "TRITON", "TRITON_DECODE"])
+    def test_out_dtype_fp32_exact_delta(self, device, backend):
+        # https://github.com/pytorch/pytorch/issues/201017: the exact dQ is zero, but
+        # the exact output 1 + 2**-8 is not representable in bf16.
+        q = torch.zeros(1, 1, 1, 16, device=device, dtype=torch.bfloat16)
+        k = torch.ones(1, 1, 2, 16, device=device, dtype=torch.bfloat16)
+        v = torch.ones(1, 1, 2, 16, device=device, dtype=torch.bfloat16)
+        v[:, :, 1:, :] = 129 / 128
+        q, k, v = (t.requires_grad_() for t in (q, k, v))
+        if backend == "eager":
+            flex = flex_attention
+        else:
+            flex = functools.partial(
+                torch.compile(flex_attention, fullgraph=True),
+                kernel_options={"BACKEND": backend},
+            )
+
+        out = flex(q, k, v, scale=0.25, out_dtype=torch.float32)
+        self.assertEqual(out.dtype, torch.float32)
+        self.assertEqual(out, torch.full_like(out, 1 + 2**-8), atol=0, rtol=0)
+        # grad_out rounds to 1 in bf16; the backward must use the rounded value throughout.
+        out.backward(torch.full_like(out, 1 + 2**-10))
+        self.assertEqual(q.grad, torch.zeros_like(q), atol=0, rtol=0)
+        self.assertEqual(k.grad, torch.zeros_like(k), atol=0, rtol=0)
+        self.assertEqual(v.grad, torch.full_like(v, 0.5), atol=0, rtol=0)
+
+    @supported_platform
+    @skip_on_cpu
+    @expected_not_implemented_on_mps
+    @common_utils.parametrize("backend", ["eager", "TRITON", "TRITON_DECODE"])
+    @common_utils.parametrize("dtype", [torch.bfloat16, torch.float16])
+    def test_out_dtype_fp32_matches_reference(self, device, backend, dtype):
+        if backend == "eager":
+            flex = flex_attention
+        else:
+            flex = functools.partial(
+                torch.compile(flex_attention, fullgraph=True),
+                kernel_options={"BACKEND": backend},
+            )
+        q_len = 1 if backend == "TRITON_DECODE" else 256
+        q, k, v = (
+            torch.randn(2, 4, s, 64, device=device, dtype=dtype, requires_grad=True)
+            for s in (q_len, 256, 256)
+        )
+
+        out = flex(q, k, v, out_dtype=torch.float32)
+        out_default = flex(q, k, v)
+        self.assertEqual(out.dtype, torch.float32)
+        q_ref, k_ref, v_ref = (t.detach().double().requires_grad_() for t in (q, k, v))
+        out_ref = flex_attention(q_ref, k_ref, v_ref)
+        self.assertEqual(out.double(), out_ref, atol=1e-2, rtol=1e-2)
+        # Skipping the final rounding to the input dtype makes the output measurably
+        # more accurate (the error ratio is ~0.64 on random inputs).
+        self.assertLess(
+            (out.double() - out_ref).norm(),
+            0.9 * (out_default.double() - out_ref).norm(),
+        )
+        grad_out = torch.randn_like(out)
+        grads = torch.autograd.grad(out, (q, k, v), grad_out)
+        # The backward rounds grad_out to the input dtype.
+        grads_ref = torch.autograd.grad(
+            out_ref, (q_ref, k_ref, v_ref), grad_out.to(dtype).double()
+        )
+        for grad, grad_ref in zip(grads, grads_ref):
+            self.assertEqual(grad.dtype, dtype)
+            self.assertEqual(grad.double(), grad_ref, atol=3e-2, rtol=3e-2)
+
+    @supported_platform
+    @skip_on_cpu
+    @skipUnless(PLATFORM_SUPPORTS_FP8, "FP8 is not supported on this platform")
+    @skip_on_mps  # requires PLATFORM_SUPPORTS_FP8
+    @common_utils.parametrize(
+        "query_dtype,out_dtype",
+        [
+            (e4m3_type, torch.bfloat16),
+            (e4m3_type, torch.float32),
+            (torch.bfloat16, torch.float32),
+        ],
+        name_fn=lambda query_dtype, out_dtype: f"{query_dtype}_to_{out_dtype}".replace(
+            "torch.", ""
+        ),
+    )
+    def test_out_dtype_fp8_inputs(self, device, query_dtype, out_dtype):
+        q = torch.zeros(1, 1, 256, 64, device=device, dtype=query_dtype)
+        k = torch.zeros(1, 1, 32, 64, device=device, dtype=e4m3_type)
+        v = torch.ones(1, 1, 32, 64, device=device)
+        v[:, :, :9] = 1.125
+        v = v.to(e4m3_type)
+
+        for flex in (flex_attention, torch.compile(flex_attention, fullgraph=True)):
+            out = flex(q, k, v, out_dtype=out_dtype)
+            # Uniform attention averages nine values of 1.125 and 23 ones; the result
+            # is not representable in fp8.
+            self.assertEqual(out.dtype, out_dtype)
+            self.assertEqual(out, torch.full_like(out, 1 + 9 / 256), atol=0, rtol=0)
+
+    @supported_platform
+    @skip_on_cpu
+    @expected_not_implemented_on_mps
+    @common_utils.parametrize("compile", [True, False])
+    def test_out_dtype_autocast(self, device, compile):
+        # The out_dtype rule applies to the query dtype after autocast.
+        q, k, v = (
+            torch.randn(1, 2, 256, 64, device=device, requires_grad=True)
+            for _ in range(3)
+        )
+        flex = (
+            torch.compile(flex_attention, fullgraph=True) if compile else flex_attention
+        )
+        with torch.autocast(device, dtype=torch.bfloat16):
+            out = flex(q, k, v, out_dtype=torch.float32)
+        self.assertEqual(out.dtype, torch.float32)
+        expected = flex(*(t.bfloat16() for t in (q, k, v)), out_dtype=torch.float32)
+        self.assertEqual(out, expected)
+        out.sum().backward()
+        self.assertEqual(q.grad.dtype, torch.float32)
+
+    @supported_platform
+    @skip_on_cpu
+    @expected_not_implemented_on_mps
+    @common_utils.parametrize(
+        "out_dtype",
+        [None, torch.float32],
+        name_fn=lambda out_dtype: str(out_dtype).replace("torch.", ""),
+    )
+    def test_lse_only_backward(self, device, out_dtype):
         # Differentiating only the logsumexp gives the backward grad_out=None.
         q, k, v = (
             torch.randn(1, 2, 256, 64, device=device, dtype=torch.bfloat16)
@@ -3819,7 +3944,9 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
         )
 
         def lse_sum(q, k, v):
-            _, aux = flex_attention(q, k, v, return_aux=AuxRequest(lse=True))
+            _, aux = flex_attention(
+                q, k, v, out_dtype=out_dtype, return_aux=AuxRequest(lse=True)
+            )
             return aux.lse.sum()
 
         inputs = [t.requires_grad_() for t in (q, k, v)]
@@ -3830,6 +3957,50 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
         for grad, grad_compiled in zip(grads, grads_compiled):
             self.assertEqual(grad_compiled, grad, atol=2e-2, rtol=2e-2)
         self.assertEqual(grads_compiled[2], torch.zeros_like(v), atol=0, rtol=0)
+
+    @supported_platform
+    @skip_on_mps
+    def test_out_dtype_hop_kwarg(self, device):
+        from torch._dynamo.testing import EagerAndRecordGraphs
+
+        q = torch.randn(1, 1, 128, 16, device=device, dtype=torch.bfloat16)
+        backend = EagerAndRecordGraphs()
+        flex = torch.compile(flex_attention, backend=backend, fullgraph=True)
+        flex(q, q, q)
+        flex(q, q, q, out_dtype=torch.float32)
+        hop_kwargs = [
+            node.kwargs
+            for graph in backend.graphs
+            for node in graph.graph.nodes
+            if node.target is torch.ops.higher_order.flex_attention
+        ]
+        # out_dtype is recorded as a HOP keyword argument only when it is passed.
+        self.assertEqual(hop_kwargs, [{}, {"out_dtype": torch.float32}])
+
+    @supported_platform
+    @skip_on_mps
+    def test_out_dtype_invalid(self, device):
+        bf16 = torch.randn(1, 1, 16, 16, device=device, dtype=torch.bfloat16)
+        fp32 = bf16.float()
+        msg = (
+            "out_dtype must be the query dtype or a wider float16, bfloat16, or float32"
+        )
+        with self.assertRaisesRegex(ValueError, msg):
+            flex_attention(bf16, bf16, bf16, out_dtype=torch.float16)
+        with self.assertRaisesRegex(ValueError, msg):
+            flex_attention(fp32, fp32, fp32, out_dtype=torch.bfloat16)
+        if device == "cpu":
+            msg, kernel_options = "not supported on cpu", None
+        else:
+            msg, kernel_options = "BACKEND='FLASH'", {"BACKEND": "FLASH"}
+        with self.assertRaisesRegex(torch._inductor.exc.InductorError, msg):
+            torch.compile(flex_attention, fullgraph=True)(
+                bf16,
+                bf16,
+                bf16,
+                out_dtype=torch.float32,
+                kernel_options=kernel_options,
+            )
 
     @unittest.skipIf(
         IS_LINUX or TEST_WITH_ROCM or TEST_WITH_SLOW,
